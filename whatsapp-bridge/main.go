@@ -2123,10 +2123,12 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var err error
 
 	// Get media info AND timestamp from the database
+	var sender string
+	var isFromMe bool
 	err = messageStore.db.QueryRow(
-		"SELECT media_type, url, media_key, file_sha256, file_enc_sha256, file_length, timestamp FROM messages WHERE id = ? AND chat_jid = ?",
+		"SELECT media_type, url, media_key, file_sha256, file_enc_sha256, file_length, timestamp, sender, is_from_me FROM messages WHERE id = ? AND chat_jid = ?",
 		messageID, chatJID,
-	).Scan(&mediaType, &url, &mediaKey, &fileSHA256, &fileEncSHA256, &fileLength, &timestamp)
+	).Scan(&mediaType, &url, &mediaKey, &fileSHA256, &fileEncSHA256, &fileLength, &timestamp, &sender, &isFromMe)
 
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to find message: %v", err)
@@ -2221,6 +2223,31 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 	// Download the media using whatsmeow client
 	mediaData, err := client.Download(context.Background(), downloader)
+	if err != nil && (errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)) {
+		// Expired on WhatsApp's CDN. Ask the linked phone to re-upload its
+		// local copy (if it still has one) and retry with the fresh path.
+		senderJID, senderErr := types.ParseJID(sender)
+		chatJIDParsed, chatErr := types.ParseJID(chatJID)
+		if senderErr == nil && chatErr == nil {
+			info := &types.MessageInfo{
+				MessageSource: types.MessageSource{
+					Chat:     chatJIDParsed,
+					Sender:   senderJID,
+					IsFromMe: isFromMe,
+					IsGroup:  chatJIDParsed.Server == types.GroupServer,
+				},
+				ID:        types.MessageID(messageID),
+				Timestamp: timestamp,
+			}
+			fmt.Printf("Media expired (404/410) for message %s, requesting retry from phone...\n", messageID)
+			newDirectPath, retryErr := requestMediaRetry(context.Background(), client, info, mediaKey)
+			if retryErr != nil {
+				return false, "", "", "", fmt.Errorf("failed to download media: %v (media retry also failed: %v)", err, retryErr)
+			}
+			downloader.DirectPath = newDirectPath
+			mediaData, err = client.Download(context.Background(), downloader)
+		}
+	}
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -2857,6 +2884,10 @@ func main() {
 		case *events.HistorySync:
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
+
+		case *events.MediaRetry:
+			// Response to a SendMediaRetryReceipt call from downloadMedia.
+			handleMediaRetryEvent(v)
 
 		case *events.Receipt:
 			// Persist read state so consumers can distinguish genuine unread
