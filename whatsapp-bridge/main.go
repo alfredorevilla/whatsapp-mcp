@@ -3047,16 +3047,15 @@ func main() {
 				continue
 			}
 
-			// Print QR code for pairing with phone
-			qrCodeShown := false
+			// Print QR code for pairing with phone. WhatsApp rotates the code
+			// roughly every 20-30s until scanned or timed out, so re-render on
+			// every "code" event rather than only the first.
 			for evt := range qrChan {
 				if evt.Event == "code" {
-					if !qrCodeShown {
-						fmt.Println("\nScan this QR code with your WhatsApp app:")
-						qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-						fmt.Println("\nWaiting for QR code scan...")
-						qrCodeShown = true
-					}
+					fmt.Println("\nScan this QR code with your WhatsApp app:")
+					qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+					fmt.Println("\nWaiting for QR code scan...")
+					_ = os.WriteFile("store/qr-code.txt", []byte(evt.Code), 0600)
 				} else if evt.Event == "success" {
 					connected <- true
 					break
